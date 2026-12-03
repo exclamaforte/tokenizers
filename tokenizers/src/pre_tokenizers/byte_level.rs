@@ -226,7 +226,17 @@ pub fn process_offsets(encoding: &mut Encoding, add_prefix_space: bool) {
                 }
                 offsets.0 = std::cmp::min(offsets.0 + leading_spaces, offsets.1);
             }
-            if trailing_spaces > 0 && offsets.1 >= trailing_spaces {
+            if leading_spaces + trailing_spaces >= token.chars().count() {
+                // The token is made only of spaces, so it covers no input byte: the
+                // trimmed span is empty. Collapsing it here (instead of subtracting
+                // `trailing_spaces` from the end) matters when the token's span is
+                // wider than its mapped characters: `add_prefix_space` prepends a
+                // space that covers no byte, so a lone `Ġ` token inherits the span of
+                // the character that follows it. Subtracting from the end then lands
+                // inside that character and the reported offsets are no longer a
+                // valid `&text[start..end]` slice.
+                offsets.1 = offsets.0;
+            } else if trailing_spaces > 0 && offsets.1 >= trailing_spaces {
                 offsets.1 = std::cmp::max(offsets.1 - trailing_spaces, offsets.0);
             }
         }
@@ -463,6 +473,43 @@ mod tests {
                 vec![],
                 AHashMap::new(),
             )
+        );
+    }
+
+    #[test]
+    fn processor_trims_offsets_all_space_token_over_multibyte_char() {
+        // `add_prefix_space` prepends a space that covers no input byte. When the
+        // model emits it as a token of its own, that token's span covers the
+        // character that follows it (three bytes for U+FB01 below). Trimming an
+        // all-space token must yield an empty span, not one that ends inside the
+        // character.
+        let start = Encoding::new(
+            vec![0; 2],
+            vec![],
+            vec!["Ġ".into(), "[UNK]".into()],
+            vec![],
+            vec![(0, 3), (3, 6)],
+            vec![],
+            vec![],
+            vec![],
+            AHashMap::new(),
+        );
+        let expected = Encoding::new(
+            vec![0; 2],
+            vec![0; 2],
+            vec!["Ġ".into(), "[UNK]".into()],
+            vec![],
+            vec![(0, 0), (3, 6)],
+            vec![],
+            vec![],
+            vec![],
+            AHashMap::from_iter(vec![(0, 0..2)]),
+        );
+        let bytelevel = ByteLevel::default().trim_offsets(true);
+        assert_eq!(
+            expected,
+            bytelevel.process(start, None, false).unwrap(),
+            "a span ending inside a multi-byte character is not a valid slice of the input"
         );
     }
 
