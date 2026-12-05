@@ -201,6 +201,19 @@ impl PostProcessor for ByteLevel {
 
 pub fn process_offsets(encoding: &mut Encoding, add_prefix_space: bool) {
     encoding.process_tokens_with_offsets_mut(|(i, (token, offsets))| {
+        // A token whose text is exactly the source segment it covers (the
+        // common case for a pre-tokenizer that does not remap text) has no
+        // synthetic whitespace to trim: its span already is the source. The
+        // count-based trim below is for the ByteLevel/Roberta mapped space,
+        // where a token CHARACTER can stand for a source BYTE (or for no byte
+        // at all, for the space `add_prefix_space` prepends). On raw text a
+        // whitespace character can be multi-byte (U+00A0 is two bytes), and
+        // subtracting its character count from the byte offsets loses real
+        // input.
+        let span = offsets.1.saturating_sub(offsets.0);
+        if span == token.len() {
+            return;
+        }
         let mut leading_spaces = token
             .chars()
             .take_while(|c| *c == BYTES_CHAR[&b' '] || c.is_whitespace())
@@ -226,7 +239,17 @@ pub fn process_offsets(encoding: &mut Encoding, add_prefix_space: bool) {
                 }
                 offsets.0 = std::cmp::min(offsets.0 + leading_spaces, offsets.1);
             }
-            if trailing_spaces > 0 && offsets.1 >= trailing_spaces {
+            if leading_spaces + trailing_spaces >= token.chars().count() {
+                // The token is made only of spaces, so it covers no input byte: the
+                // trimmed span is empty. Collapsing it here (instead of subtracting
+                // `trailing_spaces` from the end) matters when the token's span is
+                // wider than its mapped characters: `add_prefix_space` prepends a
+                // space that covers no byte, so a lone `Ġ` token inherits the span of
+                // the character that follows it. Subtracting from the end then lands
+                // inside that character and the reported offsets are no longer a
+                // valid `&text[start..end]` slice.
+                offsets.1 = offsets.0;
+            } else if trailing_spaces > 0 && offsets.1 >= trailing_spaces {
                 offsets.1 = std::cmp::max(offsets.1 - trailing_spaces, offsets.0);
             }
         }
@@ -463,6 +486,86 @@ mod tests {
                 vec![],
                 AHashMap::new(),
             )
+        );
+    }
+
+    #[test]
+    fn processor_keeps_raw_multibyte_whitespace_span() {
+        // A real whitespace CHARACTER in the input covers bytes: U+00A0 is two
+        // UTF-8 bytes and the token text equals the source segment it covers.
+        // Trimming must not subtract the character count (one) from the byte
+        // offsets; the span stays a valid slice of the input.
+        let mut encoding = Encoding::new(
+            vec![0],
+            vec![],
+            vec!["\u{00a0}".into()],
+            vec![],
+            vec![(0, 2)],
+            vec![],
+            vec![],
+            vec![],
+            AHashMap::new(),
+        );
+        process_offsets(&mut encoding, false);
+        assert_eq!(
+            encoding.get_offsets(),
+            &[(0, 2)],
+            "a raw two-byte whitespace character must keep its span"
+        );
+    }
+
+    #[test]
+    fn processor_keeps_raw_leading_space_span() {
+        // The same rule for ASCII: on raw text the space is input content, not
+        // the synthetic space `add_prefix_space` prepends.
+        let mut encoding = Encoding::new(
+            vec![0, 1],
+            vec![],
+            vec![" ".into(), "a".into()],
+            vec![],
+            vec![(0, 1), (1, 2)],
+            vec![],
+            vec![],
+            vec![],
+            AHashMap::new(),
+        );
+        process_offsets(&mut encoding, true);
+        assert_eq!(encoding.get_offsets(), &[(0, 1), (1, 2)]);
+    }
+    #[test]
+    fn processor_trims_offsets_all_space_token_over_multibyte_char() {
+        // `add_prefix_space` prepends a space that covers no input byte. When the
+        // model emits it as a token of its own, that token's span covers the
+        // character that follows it (three bytes for U+FB01 below). Trimming an
+        // all-space token must yield an empty span, not one that ends inside the
+        // character.
+        let start = Encoding::new(
+            vec![0; 2],
+            vec![],
+            vec!["Ġ".into(), "[UNK]".into()],
+            vec![],
+            vec![(0, 3), (3, 6)],
+            vec![],
+            vec![],
+            vec![],
+            AHashMap::new(),
+        );
+        let expected = Encoding::new(
+            vec![0; 2],
+            vec![0; 2],
+            vec!["Ġ".into(), "[UNK]".into()],
+            vec![],
+            vec![(0, 0), (3, 6)],
+            vec![],
+            vec![],
+            vec![],
+            AHashMap::from_iter(vec![(0, 0..2)]),
+        );
+        let bytelevel = ByteLevel::default().trim_offsets(true);
+        assert_eq!(
+            expected,
+            bytelevel.process(start, None, false).unwrap(),
+            "a span ending inside a multi-byte character is not a valid slice of the input"
         );
     }
 
